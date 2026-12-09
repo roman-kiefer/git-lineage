@@ -275,16 +275,24 @@ export class StandaloneHost implements GraphHost {
   }
 }
 
+const isInsideWorktree = (root: string, target: string): boolean => {
+  const relative = path.relative(root, target);
+  return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+};
+
 // A file of the working tree; only inside repoRoot (the path comes from the page). Missing: empty.
 export const readWorkingTreeFile = async (repoRoot: string, filePath: string): Promise<string> => {
   const root = path.resolve(repoRoot);
   const target = path.resolve(root, filePath);
-  const relative = path.relative(root, target);
-  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+  if (!isInsideWorktree(root, target)) {
     return '';
   }
   try {
-    return await fs.promises.readFile(target, 'utf8');
+    const [realRoot, realTarget] = await Promise.all([fs.promises.realpath(root), fs.promises.realpath(target)]);
+    if (!isInsideWorktree(realRoot, realTarget)) {
+      return '';
+    }
+    return await fs.promises.readFile(realTarget, 'utf8');
   } catch {
     return '';
   }

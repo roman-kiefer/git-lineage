@@ -3428,15 +3428,22 @@ var StandaloneHost = class {
     });
   }
 };
+var isInsideWorktree = (root, target) => {
+  const relative2 = path5.relative(root, target);
+  return relative2 !== "" && relative2 !== ".." && !relative2.startsWith(`..${path5.sep}`) && !path5.isAbsolute(relative2);
+};
 var readWorkingTreeFile = async (repoRoot, filePath) => {
   const root = path5.resolve(repoRoot);
   const target = path5.resolve(root, filePath);
-  const relative2 = path5.relative(root, target);
-  if (!relative2 || relative2.startsWith("..") || path5.isAbsolute(relative2)) {
+  if (!isInsideWorktree(root, target)) {
     return "";
   }
   try {
-    return await fs4.promises.readFile(target, "utf8");
+    const [realRoot, realTarget] = await Promise.all([fs4.promises.realpath(root), fs4.promises.realpath(target)]);
+    if (!isInsideWorktree(realRoot, realTarget)) {
+      return "";
+    }
+    return await fs4.promises.readFile(realTarget, "utf8");
   } catch {
     return "";
   }
@@ -3444,7 +3451,6 @@ var readWorkingTreeFile = async (repoRoot, filePath) => {
 var isBinary = (text) => text.slice(0, 8e3).includes(String.fromCharCode(0));
 
 // src/standalone/server.ts
-var COOKIE_PREFIX = "ggn_token_";
 var MAX_BODY_BYTES = 1024 * 1024;
 var BUNDLED = fs5.existsSync(path6.join(__dirname, "webview", "main.js"));
 var DIST_DIR = BUNDLED ? path6.join(__dirname, "webview") : path6.resolve(__dirname, "..", "..", "webview", "dist");
@@ -3455,11 +3461,12 @@ var STATIC_FILES = {
   "/dist/standaloneBridge.js": "application/javascript; charset=utf-8",
   "/dist/standaloneBridge.css": "text/css; charset=utf-8"
 };
-var PAGE = `<!doctype html>
+var renderPage = (token) => `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="git-lineage-token" content="${token}" />
     <title>Git Lineage</title>
     <!-- Browser tab icon, served as a file (see /favicon.png below). -->
     <link rel="icon" type="image/png" href="/favicon.png" />
@@ -3480,7 +3487,6 @@ var sameToken = (given, token) => {
   const tokenBytes = Buffer.from(token, "utf8");
   return givenBytes.length === tokenBytes.length && (0, import_crypto.timingSafeEqual)(givenBytes, tokenBytes);
 };
-var cookieToken = (request, name) => (request.headers.cookie ?? "").split(";").map((part) => part.trim().split("=")).find(([key]) => key === name)?.[1];
 var send = (response, status, body, type = "text/plain; charset=utf-8") => {
   response.writeHead(status, {
     "Content-Type": type,
@@ -3507,13 +3513,23 @@ var startServer = async (options) => {
   host.onNoClients = () => controller.onClosed();
   const token = (0, import_crypto.randomBytes)(32).toString("hex");
   let port = options.port;
-  const cookieName = () => `${COOKIE_PREFIX}${port}`;
   const allowedHosts = () => [`127.0.0.1:${port}`, `localhost:${port}`];
-  const allowedOrigins = () => allowedHosts().map((value) => `http://${value}`);
   const server = http.createServer((request, response) => {
-    const url2 = new URL(request.url ?? "/", "http://127.0.0.1");
-    if (!allowedHosts().includes(request.headers.host ?? "")) {
+    const requestHost = request.headers.host ?? "";
+    if (!allowedHosts().includes(requestHost)) {
       send(response, 421, "Unknown host.");
+      return;
+    }
+    const origin = `http://${requestHost}`;
+    let url2;
+    try {
+      url2 = new URL(request.url ?? "", origin);
+    } catch {
+      send(response, 400, "Invalid request URL.");
+      return;
+    }
+    if (!request.url?.startsWith("/") || url2.origin !== origin) {
+      send(response, 400, "Invalid request URL.");
       return;
     }
     if (request.method === "GET" && url2.pathname === "/") {
@@ -3521,13 +3537,12 @@ var startServer = async (options) => {
         send(response, 403, "Token required: open the URL printed by the server.");
         return;
       }
-      response.setHeader("Set-Cookie", `${cookieName()}=${token}; HttpOnly; SameSite=Strict; Path=/`);
       response.setHeader(
         "Content-Security-Policy",
         "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
       );
       response.setHeader("Cross-Origin-Opener-Policy", "same-origin");
-      send(response, 200, PAGE, "text/html; charset=utf-8");
+      send(response, 200, renderPage(token), "text/html; charset=utf-8");
       return;
     }
     if (request.method === "GET" && (url2.pathname === "/favicon.png" || url2.pathname === "/favicon.ico")) {
@@ -3539,10 +3554,6 @@ var startServer = async (options) => {
         response.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "max-age=3600", "X-Content-Type-Options": "nosniff" });
         response.end(data);
       });
-      return;
-    }
-    if (!sameToken(cookieToken(request, cookieName()), token)) {
-      send(response, 403, "Forbidden.");
       return;
     }
     if (request.method === "GET" && STATIC_FILES[url2.pathname]) {
@@ -3561,6 +3572,10 @@ var startServer = async (options) => {
       return;
     }
     if (request.method === "GET" && url2.pathname === "/events") {
+      if (!sameToken(url2.searchParams.get("token") ?? void 0, token)) {
+        send(response, 403, "Forbidden.");
+        return;
+      }
       response.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-store",
@@ -3573,7 +3588,8 @@ var startServer = async (options) => {
     }
     if (request.method === "POST" && url2.pathname === "/message") {
       const type = String(request.headers["content-type"] ?? "").split(";")[0].trim();
-      if (type !== "application/json" || !allowedOrigins().includes(String(request.headers.origin ?? ""))) {
+      const bearer = request.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+      if (type !== "application/json" || request.headers.origin !== origin || !sameToken(bearer, token)) {
         send(response, 403, "Forbidden.");
         return;
       }

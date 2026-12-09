@@ -8,7 +8,7 @@ import { GraphController, UNCOMMITTED_HASH } from '../src/core/graphController';
 import type { ConfirmOptions, GraphHost, PromptOptions } from '../src/core/graphHost';
 import { GitService } from '../src/git/gitService';
 import { startServer, type RunningServer } from '../src/standalone/server';
-import { DEFAULT_SETTINGS, readSettingsFile, StandaloneHost } from '../src/standalone/standaloneHost';
+import { DEFAULT_SETTINGS, readSettingsFile, readWorkingTreeFile, StandaloneHost } from '../src/standalone/standaloneHost';
 import { sanitizeSettings } from '../src/core/settingsForm';
 import { FormAnswerer } from './helpers/formAnswers';
 
@@ -176,18 +176,17 @@ describe('Local server (Claude Code browser pane)', () => {
     await server.close();
   });
 
-  it('the start page sets the token cookie, everything else needs it', async () => {
+  it('supplies the token to the page without setting a cookie', async () => {
     const start = await request(server, { path: '/' });
     expect(start.status).toBe(200);
-    // The cookie name carries the port: two servers on localhost must not share one token cookie.
-    expect(start.headers['set-cookie']?.[0]).toMatch(
-      new RegExp(`^ggn_token_${server.port}=[0-9a-f]{64}; HttpOnly; SameSite=Strict; Path=/`),
-    );
+    expect(start.body).toContain(`<meta name="git-lineage-token" content="${server.token}"`);
+    expect(start.headers['set-cookie']).toBeUndefined();
+    expect(start.headers['referrer-policy']).toBe('no-referrer');
     expect(start.headers['access-control-allow-origin']).toBeUndefined();
     expect((await request(server, { path: '/events' })).status).toBe(403);
-    expect((await request(server, { path: '/dist/main.js', headers: { Cookie: `ggn_token_${server.port}=wrong` } })).status).toBe(403);
-    // A valid token under another port's cookie name is not accepted.
-    expect((await request(server, { path: '/dist/main.js', headers: { Cookie: `ggn_token_1=${server.token}` } })).status).toBe(403);
+    expect((await request(server, { path: '/events?token=wrong' })).status).toBe(403);
+    const cookie = `ggn_token_${server.port}=${server.token}`;
+    expect((await request(server, { path: '/events', headers: { Cookie: cookie } })).status).toBe(403);
   });
 
   it('favicon without token (the extension icon), but only for its own host', async () => {
@@ -199,19 +198,25 @@ describe('Local server (Claude Code browser pane)', () => {
 
   it('a foreign Host header (DNS rebinding) and a foreign Origin are refused', async () => {
     expect((await request(server, { path: '/', headers: { Host: 'evil.example' } })).status).toBe(421);
-    const cookie = `ggn_token_${server.port}=${server.token}`;
-    const post = (headers: Record<string, string>) =>
-      request(server, { method: 'POST', path: '/message', headers: { Cookie: cookie, ...headers }, body: '{"type":"refresh"}' });
-    expect((await post({ 'Content-Type': 'application/json', Origin: 'http://evil.example' })).status).toBe(403);
-    expect((await post({ 'Content-Type': 'text/plain', Origin: `http://127.0.0.1:${server.port}` })).status).toBe(403);
-    expect((await post({ 'Content-Type': 'application/json', Origin: `http://127.0.0.1:${server.port}` })).status).toBe(204);
+    const headers = { Authorization: `Bearer ${server.token}`, 'Content-Type': 'application/json', Origin: `http://127.0.0.1:${server.port}` };
+    const post = (overrides: Record<string, string>) =>
+      request(server, { method: 'POST', path: '/message', headers: { ...headers, ...overrides }, body: '{"type":"refresh"}' });
+    expect((await post({ Origin: 'http://evil.example' })).status).toBe(403);
+    expect((await post({ Origin: `http://localhost:${server.port}` })).status).toBe(403);
+    expect((await post({ 'Content-Type': 'text/plain' })).status).toBe(403);
+    expect((await post({ Authorization: '', Cookie: `ggn_token_${server.port}=${server.token}` })).status).toBe(403);
+    expect((await post({})).status).toBe(204);
+  });
+
+  it('rejects request targets outside its origin and keeps serving requests', async () => {
+    expect((await request(server, { path: 'http://example.invalid/' })).status).toBe(400);
+    expect((await request(server, { path: '/' })).status).toBe(200);
   });
 
   it('ready via POST delivers init through the event stream', async () => {
-    const cookie = `ggn_token_${server.port}=${server.token}`;
     const firstMessage = new Promise<Posted>((resolve, reject) => {
       const req = http.get(
-        { host: '127.0.0.1', port: server.port, path: '/events', headers: { Cookie: cookie } },
+        { host: '127.0.0.1', port: server.port, path: `/events?token=${server.token}` },
         (res) => {
           let buffer = '';
           res.on('data', (chunk) => {
@@ -234,7 +239,7 @@ describe('Local server (Claude Code browser pane)', () => {
     const sent = await request(server, {
       method: 'POST',
       path: '/message',
-      headers: { Cookie: cookie, 'Content-Type': 'application/json', Origin: `http://127.0.0.1:${server.port}` },
+      headers: { Authorization: `Bearer ${server.token}`, 'Content-Type': 'application/json', Origin: `http://127.0.0.1:${server.port}` },
       body: JSON.stringify({ type: 'ready' }),
     });
     expect(sent.status).toBe(204);
@@ -257,11 +262,12 @@ describe('Local server with the start page token (default of the command line)',
     expect(server.url).toBe(`http://127.0.0.1:${server.port}/?token=${server.token}`);
     const without = await request(server, { path: '/' });
     expect(without.status).toBe(403);
-    expect(without.headers['set-cookie']).toBeUndefined();
+    expect(without.body).not.toContain(server.token);
     expect((await request(server, { path: '/?token=wrong' })).status).toBe(403);
     const start = await request(server, { path: `/?token=${server.token}` });
     expect(start.status).toBe(200);
-    expect(start.headers['set-cookie']?.[0]).toMatch(new RegExp(`^ggn_token_${server.port}=${server.token};`));
+    expect(start.body).toContain(`<meta name="git-lineage-token" content="${server.token}"`);
+    expect(start.headers['set-cookie']).toBeUndefined();
   });
 
   it('no opener and no framing by other pages', async () => {
@@ -274,11 +280,30 @@ describe('Local server with the start page token (default of the command line)',
     // 64 characters like the real token, but 128 bytes in UTF-8.
     const umlauts = encodeURIComponent('\u00e4'.repeat(64));
     expect((await request(server, { path: `/?token=${umlauts}` })).status).toBe(403);
-    // Same through the cookie (sent as Latin-1 bytes).
-    const cookie = `ggn_token_${server.port}=${'\u00e4'.repeat(64)}`;
-    expect((await request(server, { path: '/dist/main.js', headers: { Cookie: cookie } })).status).toBe(403);
+    expect((await request(server, { path: `/events?token=${umlauts}` })).status).toBe(403);
     expect((await request(server, { path: `/?token=${server.token}` })).status).toBe(200);
   });
+});
+
+it('keeps working-tree reads inside the resolved worktree', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ggn-file-view-'));
+  try {
+    const root = path.join(dir, 'worktree');
+    fs.mkdirSync(root);
+    fs.mkdirSync(path.join(root, 'subdir'));
+    fs.writeFileSync(path.join(root, 'subdir', 'note.txt'), 'inside');
+    fs.writeFileSync(path.join(dir, 'note.txt'), 'outside');
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    fs.symlinkSync(path.join(root, 'subdir'), path.join(root, 'inside-link'), linkType);
+    fs.symlinkSync(dir, path.join(root, 'outside-link'), linkType);
+
+    expect(await readWorkingTreeFile(root, 'subdir/note.txt')).toBe('inside');
+    expect(await readWorkingTreeFile(root, 'inside-link/note.txt')).toBe('inside');
+    expect(await readWorkingTreeFile(root, 'outside-link/note.txt')).toBe('');
+    expect(await readWorkingTreeFile(root, '../note.txt')).toBe('');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 describe('Settings (gear in the toolbar)', () => {

@@ -15,9 +15,8 @@ import { DEFAULT_SETTINGS, readSettingsFile, StandaloneHost } from './standalone
 // Security (see docs/claude-code.md):
 // - listens on 127.0.0.1 only;
 // - Host header must name 127.0.0.1/localhost with this port (DNS rebinding);
-// - a random token per start is required for everything except the favicon: the start page
-//   wants it as ?token= (the URL printed at start) and hands it out as an HttpOnly
-//   SameSite=Strict cookie for the rest (--no-require-token: start page without ?token=);
+// - a random token per start protects the page, event stream and messages. The page passes
+//   it to the same-origin bridge in HTML, without a browser cookie shared across ports;
 // - POST only with JSON content type and our own Origin; no CORS headers at all;
 // - no opener and no framing by other pages (COOP, frame-ancestors).
 
@@ -37,9 +36,6 @@ export type RunningServer = {
   close(): Promise<void>;
 };
 
-// Cookie name prefix; the port is appended because browsers share cookies across the ports of
-// one host (two servers on localhost would otherwise overwrite each other's token).
-const COOKIE_PREFIX = 'ggn_token_';
 const MAX_BODY_BYTES = 1024 * 1024;
 // Assets: next to the bundled server in the Claude Code plugin (server.js, webview/, icon.png),
 // otherwise in the repository (out/standalone/server.js -> webview/dist, media/icon.png).
@@ -54,11 +50,12 @@ const STATIC_FILES: Record<string, string> = {
   '/dist/standaloneBridge.css': 'text/css; charset=utf-8',
 };
 
-const PAGE = `<!doctype html>
+const renderPage = (token: string): string => `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="git-lineage-token" content="${token}" />
     <title>Git Lineage</title>
     <!-- Browser tab icon, served as a file (see /favicon.png below). -->
     <link rel="icon" type="image/png" href="/favicon.png" />
@@ -82,12 +79,6 @@ const sameToken = (given: string | undefined, token: string): boolean => {
   const tokenBytes = Buffer.from(token, 'utf8');
   return givenBytes.length === tokenBytes.length && timingSafeEqual(givenBytes, tokenBytes);
 };
-
-const cookieToken = (request: http.IncomingMessage, name: string): string | undefined =>
-  (request.headers.cookie ?? '')
-    .split(';')
-    .map((part) => part.trim().split('='))
-    .find(([key]) => key === name)?.[1];
 
 const send = (response: http.ServerResponse, status: number, body: string, type = 'text/plain; charset=utf-8'): void => {
   response.writeHead(status, {
@@ -118,37 +109,44 @@ export const startServer = async (options: ServerOptions): Promise<RunningServer
 
   const token = randomBytes(32).toString('hex');
   let port = options.port;
-  // Token cookie of this server (port known only after listen when port 0 was asked for).
-  const cookieName = (): string => `${COOKIE_PREFIX}${port}`;
   const allowedHosts = (): string[] => [`127.0.0.1:${port}`, `localhost:${port}`];
-  const allowedOrigins = (): string[] => allowedHosts().map((value) => `http://${value}`);
 
   const server = http.createServer((request, response) => {
-    const url = new URL(request.url ?? '/', 'http://127.0.0.1');
-    if (!allowedHosts().includes(request.headers.host ?? '')) {
+    const requestHost = request.headers.host ?? '';
+    if (!allowedHosts().includes(requestHost)) {
       send(response, 421, 'Unknown host.');
       return;
     }
+    const origin = `http://${requestHost}`;
+    let url: URL;
+    try {
+      url = new URL(request.url ?? '', origin);
+    } catch {
+      send(response, 400, 'Invalid request URL.');
+      return;
+    }
+    if (!request.url?.startsWith('/') || url.origin !== origin) {
+      send(response, 400, 'Invalid request URL.');
+      return;
+    }
 
-    // Start page: hands out the token cookie, only for ?token=<token> (unless --no-require-token).
+    // The hex token goes only to an authorized page (unless --no-require-token is set).
     if (request.method === 'GET' && url.pathname === '/') {
       if (options.requireToken && !sameToken(url.searchParams.get('token') ?? undefined, token)) {
         send(response, 403, 'Token required: open the URL printed by the server.');
         return;
       }
-      response.setHeader('Set-Cookie', `${cookieName()}=${token}; HttpOnly; SameSite=Strict; Path=/`);
       response.setHeader(
         'Content-Security-Policy',
         "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
       );
       // A page that opened this one keeps no reference to it (no forged window messages).
       response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-      send(response, 200, PAGE, 'text/html; charset=utf-8');
+      send(response, 200, renderPage(token), 'text/html; charset=utf-8');
       return;
     }
 
-    // Favicon without token: the browser (or the pane around it) may fetch it without the cookie,
-    // and the icon reveals nothing about the repository.
+    // The favicon and bundled assets contain no repository data or credentials.
     if (request.method === 'GET' && (url.pathname === '/favicon.png' || url.pathname === '/favicon.ico')) {
       fs.readFile(ICON_FILE, (error, data) => {
         if (error) {
@@ -158,11 +156,6 @@ export const startServer = async (options: ServerOptions): Promise<RunningServer
         response.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'max-age=3600', 'X-Content-Type-Options': 'nosniff' });
         response.end(data);
       });
-      return;
-    }
-
-    if (!sameToken(cookieToken(request, cookieName()), token)) {
-      send(response, 403, 'Forbidden.');
       return;
     }
 
@@ -184,6 +177,11 @@ export const startServer = async (options: ServerOptions): Promise<RunningServer
 
     // Server -> page: one long-lived event stream per open page.
     if (request.method === 'GET' && url.pathname === '/events') {
+      // EventSource does not support custom request headers.
+      if (!sameToken(url.searchParams.get('token') ?? undefined, token)) {
+        send(response, 403, 'Forbidden.');
+        return;
+      }
       response.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -198,7 +196,8 @@ export const startServer = async (options: ServerOptions): Promise<RunningServer
     // Page -> server: webview messages and answers to dialogs.
     if (request.method === 'POST' && url.pathname === '/message') {
       const type = String(request.headers['content-type'] ?? '').split(';')[0].trim();
-      if (type !== 'application/json' || !allowedOrigins().includes(String(request.headers.origin ?? ''))) {
+      const bearer = request.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+      if (type !== 'application/json' || request.headers.origin !== origin || !sameToken(bearer, token)) {
         send(response, 403, 'Forbidden.');
         return;
       }

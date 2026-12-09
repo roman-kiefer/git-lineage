@@ -1,12 +1,14 @@
 "use strict";
 (() => {
   // webview/src/standaloneBridge.ts
+  var token = document.querySelector('meta[name="git-lineage-token"]')?.content ?? "";
   var sendToServer = (message) => {
     void fetch("/message", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
       body: JSON.stringify(message),
-      credentials: "same-origin"
+      credentials: "omit",
+      redirect: "error"
     });
   };
   var answer = (id, value) => {
@@ -116,7 +118,7 @@
       })
     );
   };
-  var events = new EventSource("/events");
+  var events = new EventSource(`/events?${new URLSearchParams({ token })}`);
   events.onopen = () => {
     connected = true;
     wasConnected = true;

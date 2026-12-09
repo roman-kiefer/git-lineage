@@ -5,6 +5,8 @@
 // - questions of the host (confirm, prompt, copy) are answered here with a small dialog.
 import './styles/standalone.css';
 
+const token = document.querySelector<HTMLMetaElement>('meta[name="git-lineage-token"]')?.content ?? '';
+
 type HostRequest =
   | { id: number; kind: 'confirm'; message: string; detail?: string; buttons: string[] }
   | { id: number; kind: 'prompt'; title: string; prompt: string; value?: string; error?: string }
@@ -13,9 +15,10 @@ type HostRequest =
 const sendToServer = (message: unknown): void => {
   void fetch('/message', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
     body: JSON.stringify(message),
-    credentials: 'same-origin',
+    credentials: 'omit',
+    redirect: 'error',
   });
 };
 
@@ -152,7 +155,7 @@ const reportDisconnected = (): void => {
   );
 };
 
-const events = new EventSource('/events');
+const events = new EventSource(`/events?${new URLSearchParams({ token })}`);
 events.onopen = () => {
   connected = true;
   wasConnected = true;
