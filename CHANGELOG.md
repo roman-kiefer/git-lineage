@@ -3,6 +3,16 @@
 All notable changes to Git Lineage are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-09
+
+### Security
+
+- The standalone server uses explicit tokens for browser requests, handles invalid request URLs, and confines working-tree file reads to the selected worktree.
+
+### Fixed
+
+- The uncommitted changes line no longer uses lanes that start further down the graph.
+
 ## [0.3.0] - 2026-11-18
 
 ### Added
