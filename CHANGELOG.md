@@ -3,6 +3,12 @@
 All notable changes to Git Lineage are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-22
+
+### Security
+
+- Updated the transitive Vite development dependency from 8.3.6 to 8.4.4 to address [CVE-2026-140097](https://github.com/advisories/GHSA-p4f5-76q4-ffq7).
+
 ## [0.3.1] - 2026-12-09
 
 ### Security
